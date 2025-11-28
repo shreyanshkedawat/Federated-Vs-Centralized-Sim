@@ -166,13 +166,11 @@ class Server:
     def __init__(self, clients, checkpoint_path="checkpoint.pkl"):
         self.clients = clients
         self.checkpoint_path = checkpoint_path
-        X_server, y_server = generate_client_data(n_samples=800)
-        plot_generated(X_server, y_server)
-        X_val, X_test, y_val, y_test = train_test_split(X_server, y_server, test_size=0.5, random_state=42)
-        self.X_val, self.y_val = X_val, y_val
-        self.X_test, self.y_test = X_test, y_test
-        # initialize global model (train a small skeleton on val subset)
-        self.global_params = self._init_skeleton(self.X_val, self.y_val)
+        # Generate small dataset just for visualization and initialization
+        X_init, y_init = generate_client_data(n_samples=200)
+        plot_generated(X_init, y_init)
+        # initialize global model (train a small skeleton on init data)
+        self.global_params = self._init_skeleton(X_init, y_init)
         print(self.global_params)
         self._save_checkpoint()
     
@@ -250,11 +248,6 @@ class Server:
         
         self.global_params = weighted_sum
         return
-    
-    def evaluate(self):
-        val_acc = accuracy_score(self.y_val, predict(self.global_params, self.X_val))
-        test_acc = accuracy_score(self.y_test, predict(self.global_params, self.X_test))
-        return val_acc, test_acc
     
     def evaluate_with_clients(self, eval_clients):
         # Perform weighted evaluation using a set of clients
@@ -346,7 +339,7 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
         
         # Store training round stats (without evaluation)
         rounds_stats.append({"round": rnd, "type": "training", "accepted": len(selected), "rejected": len(rejected),
-                             "val_acc": None, "test_acc": None, "client_eval_acc": None, "arrivals": len(arrivals)})
+                              "arrivals": len(arrivals), "client_eval_acc": None})
         global_history.append(server.global_params.copy())
         
         print(f"  arrivals={len(arrivals):3d}")
@@ -365,15 +358,9 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
             # Perform weighted evaluation with selected clients
             client_eval_acc = server.evaluate_with_clients(eval_selected)
             
-            # Also evaluate on server's validation and test sets for comparison
-            val_acc, test_acc = server.evaluate()
-            
             # Update the last training round stats with evaluation results
-            rounds_stats[-1]["val_acc"] = val_acc
-            rounds_stats[-1]["test_acc"] = test_acc
             rounds_stats[-1]["client_eval_acc"] = client_eval_acc
             
-            print(f"  Server val_acc={val_acc:.4f}, test_acc={test_acc:.4f}")
             if client_eval_acc is not None:
                 print(f"  Client-based eval_acc={client_eval_acc:.4f} (weighted by {len(eval_selected)} clients)")
                 last_eval_acc = client_eval_acc
@@ -389,25 +376,22 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
 
 # ---------- Run the simulation ----------
 server, clients, stats_df, global_history = run_simulation(num_clients=1000, clients_per_round=120,
-                                                           max_rounds=100, desired_acc=0.97,
+                                                           max_rounds=100, desired_acc=0.95,
                                                            reporting_window=20.0, eval_clients_per_round=100,
                                                            eval_interval=10)
 print(global_history[-1]) # global parameters after every round of federated learning.
 
 # ---------- Plots and brief summaries ----------
 # Filter to only rounds with evaluation data
-eval_stats = stats_df[stats_df['val_acc'].notna()].copy()
+eval_stats = stats_df[stats_df['client_eval_acc'].notna()].copy()
 
 plt.figure(figsize=(12,5))
 plt.subplot(1,2,1)
-if len(eval_stats) > 0:
-    plt.plot(eval_stats['round'], eval_stats['val_acc'], marker='o', label='Server val_acc')
-    plt.plot(eval_stats['round'], eval_stats['test_acc'], marker='x', label='Server test_acc')
-    if eval_stats['client_eval_acc'].notna().any():
-        plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='s', label='Client eval_acc (weighted)', linewidth=2)
+if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
+    plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='o', label='Client eval_acc (weighted)', linewidth=2, color='blue')
 plt.xlabel("Training Round")
 plt.ylabel("Accuracy")
-plt.title("FL@Scale-like simulation: Accuracy (Evaluated every 10 rounds)")
+plt.title("FL@Scale-like simulation: Client-Based Accuracy (Evaluated every 10 rounds)")
 plt.grid(True)
 plt.legend()
 
@@ -421,7 +405,4 @@ plt.tight_layout()
 plt.show()
 
 # Show last 10 round stats
-stats_df.tail(10)
-
-#Parameters to change to get more arrivals-
-#battery_threshold, reporting_window
+print(stats_df.tail(10))
