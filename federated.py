@@ -12,7 +12,6 @@
 # The code builds on a simple logistic model (2D input => binary classification).
 
 import numpy as np
-import os
 import pickle
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
@@ -72,7 +71,7 @@ class Client:
     def __init__(self, cid):
         self.id = cid
         self.battery = np.clip(np.random.beta(1.3,2.2), 0.01, 1.0) * 100  # fraction 0-1 * 100
-        # print(self.battery*100)
+        # print(self.battery)
         self.conn_type = np.random.choice(["free","paid"], p=[0.7,0.3])
         if self.conn_type == "free":
             self.bandwidth = np.random.uniform(0.5, 6.0)   # Mbps
@@ -152,6 +151,15 @@ class Client:
         X_new, y_new = generate_client_data(n_samples=n_new)
         self.X = np.vstack([self.X, X_new])
         self.y = np.concatenate([self.y, y_new])
+    
+    def evaluate_model(self, params):
+        # Evaluate given model parameters on client's local data
+        # Returns accuracy and number of samples
+        if len(self.y) == 0:
+            return 0.0, 0
+        predictions = predict(params, self.X)
+        acc = accuracy_score(self.y, predictions)
+        return acc, len(self.y)
 
 # ---------- Server (holds checkpoint, selection logic, aggregation) ----------
 class Server:
@@ -190,9 +198,15 @@ class Server:
         with open(self.checkpoint_path, "rb") as f:
             return pickle.load(f)
     
-    def select_clients(self, num_to_select, battery_threshold=10, selection_bias=None):
+    def select_clients(self, num_to_select, battery_threshold=10, selection_bias=None, exclude_ids=None):
         # Step 1: accept devices that check in and meet battery threshold
-        checkins = [c for c in self.clients if c.check_in() and c.battery >= battery_threshold]
+        # exclude_ids: list of client IDs to exclude from selection (for evaluation rounds)
+        if exclude_ids is None:
+            exclude_ids = set()
+        else:
+            exclude_ids = set(exclude_ids)
+        
+        checkins = [c for c in self.clients if c.check_in() and c.battery >= battery_threshold and c.id not in exclude_ids]
         # For fairness we may reject some devices explicitly (simulate "come back later")
         if len(checkins) == 0:
             return [], []
@@ -241,22 +255,44 @@ class Server:
         val_acc = accuracy_score(self.y_val, predict(self.global_params, self.X_val))
         test_acc = accuracy_score(self.y_test, predict(self.global_params, self.X_test))
         return val_acc, test_acc
+    
+    def evaluate_with_clients(self, eval_clients):
+        # Perform weighted evaluation using a set of clients
+        # Returns aggregated accuracy weighted by number of samples
+        if len(eval_clients) == 0:
+            return None
+        
+        total_samples = 0
+        weighted_acc = 0.0
+        
+        for c in eval_clients:
+            acc, n_samples = c.evaluate_model(self.global_params)
+            weighted_acc += acc * n_samples
+            total_samples += n_samples
+        
+        if total_samples == 0:
+            return None
+        
+        return weighted_acc / total_samples
 
 # ---------- Simulation driver following the FL@Scale steps ----------
 def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
-                   desired_acc=0.90, reporting_window=15.0):
+                   desired_acc=0.90, reporting_window=15.0, eval_clients_per_round=100, eval_interval=10):
     # reporting_window (seconds simulated) defines how long server waits for arrivals in a round
+    # eval_interval: perform evaluation every N training rounds
+    # eval_clients_per_round: number of clients to use for evaluation
     clients = [Client(i) for i in range(num_clients)]
     server = Server(clients)
     rounds_stats = []
     global_history = []
+    last_eval_acc = None  # Track last evaluation accuracy for convergence check
     
     for rnd in range(1, max_rounds+1):
         # -------- Step 1: Selection (devices check-in) --------
         selected, rejected = server.select_clients(num_to_select=clients_per_round, battery_threshold=10)
         
         # Log selection counts and rejections
-        print(f"Round {rnd}: {len(selected)} accepted, {len(rejected)} rejected")
+        print(f"Training Round {rnd}: {len(selected)} accepted, {len(rejected)} rejected")
         
         # -------- Step 2: Server loads checkpoint --------
         global_model = server._load_checkpoint()
@@ -298,6 +334,7 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
         server._save_checkpoint()
         
         # -------- Post-round bookkeeping: send new data to selected clients and update their last_seen --------
+        selected_ids = [c.id for c in selected]
         for c in selected:
             c.receive_new_data(n_new=np.random.randint(2,8))
             c.last_seen_round = rnd
@@ -307,17 +344,45 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
                 # some devices may recharge slightly if not used
                 c.battery = min(100.0, c.battery + np.random.uniform(0, 5))
         
-        # Evaluate global model
-        val_acc, test_acc = server.evaluate()
-        rounds_stats.append({"round": rnd, "accepted": len(selected), "rejected": len(rejected),
-                             "val_acc": val_acc, "test_acc": test_acc, "arrivals": len(arrivals)})
+        # Store training round stats (without evaluation)
+        rounds_stats.append({"round": rnd, "type": "training", "accepted": len(selected), "rejected": len(rejected),
+                             "val_acc": None, "test_acc": None, "client_eval_acc": None, "arrivals": len(arrivals)})
         global_history.append(server.global_params.copy())
         
-        print(f"  arrivals={len(arrivals):3d}, val_acc={val_acc:.4f}, test_acc={test_acc:.4f}")
+        print(f"  arrivals={len(arrivals):3d}")
         
-        if val_acc >= desired_acc:
-            print(f"Desired accuracy {desired_acc} reached at round {rnd}")
-            break
+        # -------- Evaluation Round (every eval_interval training rounds) --------
+        if rnd % eval_interval == 0:
+            print(f"\n=== Evaluation Round after Training Round {rnd} ===")
+            # Select different clients for evaluation (exclude those used in recent training)
+            eval_selected, eval_rejected = server.select_clients(
+                num_to_select=eval_clients_per_round, 
+                battery_threshold=10, 
+                exclude_ids=selected_ids
+            )
+            print(f"Evaluation: {len(eval_selected)} clients selected, {len(eval_rejected)} rejected")
+            
+            # Perform weighted evaluation with selected clients
+            client_eval_acc = server.evaluate_with_clients(eval_selected)
+            
+            # Also evaluate on server's validation and test sets for comparison
+            val_acc, test_acc = server.evaluate()
+            
+            # Update the last training round stats with evaluation results
+            rounds_stats[-1]["val_acc"] = val_acc
+            rounds_stats[-1]["test_acc"] = test_acc
+            rounds_stats[-1]["client_eval_acc"] = client_eval_acc
+            
+            print(f"  Server val_acc={val_acc:.4f}, test_acc={test_acc:.4f}")
+            if client_eval_acc is not None:
+                print(f"  Client-based eval_acc={client_eval_acc:.4f} (weighted by {len(eval_selected)} clients)")
+                last_eval_acc = client_eval_acc
+            print()
+            
+            # Check convergence based on client evaluation accuracy
+            if client_eval_acc is not None and client_eval_acc >= desired_acc:
+                print(f"Desired accuracy {desired_acc} reached at round {rnd} (client-based evaluation)")
+                break
     
     stats_df = pd.DataFrame(rounds_stats)
     return server, clients, stats_df, global_history
@@ -325,18 +390,34 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
 # ---------- Run the simulation ----------
 server, clients, stats_df, global_history = run_simulation(num_clients=1000, clients_per_round=120,
                                                            max_rounds=100, desired_acc=0.97,
-                                                           reporting_window=20.0)
+                                                           reporting_window=20.0, eval_clients_per_round=100,
+                                                           eval_interval=10)
 print(global_history[-1]) # global parameters after every round of federated learning.
 
 # ---------- Plots and brief summaries ----------
-plt.figure(figsize=(9,4))
-plt.plot(stats_df['round'], stats_df['val_acc'], marker='o', label='val_acc')
-plt.plot(stats_df['round'], stats_df['test_acc'], marker='x', label='test_acc')
-plt.xlabel("Round")
+# Filter to only rounds with evaluation data
+eval_stats = stats_df[stats_df['val_acc'].notna()].copy()
+
+plt.figure(figsize=(12,5))
+plt.subplot(1,2,1)
+if len(eval_stats) > 0:
+    plt.plot(eval_stats['round'], eval_stats['val_acc'], marker='o', label='Server val_acc')
+    plt.plot(eval_stats['round'], eval_stats['test_acc'], marker='x', label='Server test_acc')
+    if eval_stats['client_eval_acc'].notna().any():
+        plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='s', label='Client eval_acc (weighted)', linewidth=2)
+plt.xlabel("Training Round")
 plt.ylabel("Accuracy")
-plt.title("FL@Scale-like simulation: Validation & Test Accuracy per Round")
+plt.title("FL@Scale-like simulation: Accuracy (Evaluated every 10 rounds)")
 plt.grid(True)
 plt.legend()
+
+plt.subplot(1,2,2)
+plt.plot(stats_df['round'], stats_df['arrivals'], marker='o', color='green')
+plt.xlabel("Training Round")
+plt.ylabel("Successful Arrivals")
+plt.title("Successful Client Arrivals per Round")
+plt.grid(True)
+plt.tight_layout()
 plt.show()
 
 # Show last 10 round stats
