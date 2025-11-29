@@ -59,7 +59,8 @@ def generate_client_data(n_samples=50, balanced=True, center_shift=1):
     return X[perm], y[perm]
 
 def plot_generated(X,y):
-    plt.figure(figsize=(6,6))
+    plt.figure(figsize=(12,7))
+    plt.subplot(2,2,1)
     plt.scatter(X[:,0], X[:,1], c=y, s=40)
     plt.title("Generated Data is Like")
     plt.xlabel("Feature 1")
@@ -173,6 +174,9 @@ class Server:
         self.global_params = self._init_skeleton(X_init, y_init)
         print(self.global_params)
         self._save_checkpoint()
+        # Communication cost tracking (in MB)
+        self.total_download_mb = 0.0  # Server -> Clients (model distribution)
+        self.total_upload_mb = 0.0    # Clients -> Server (parameter updates)
     
     def _init_skeleton(self, X, y):
         params = np.zeros(3)
@@ -225,11 +229,14 @@ class Server:
     
     def send_model_and_configuration(self, selected, global_model, config):
         # load checkpoint (Step 2) and send model + config to each selected client (Step 3)
+        model_size_mb = config.get("model_size_mb", 20)
         for c in selected:
             c.receive_model_and_config(global_model, config)
+            # Track download cost (server sends model to client)
+            self.total_download_mb += model_size_mb
         return
     
-    def aggregate_as_arrivals(self, arrivals):
+    def aggregate_as_arrivals(self, arrivals, model_size_mb=20):
         # arrivals: list of tuples (arrival_time, n_samples, params)
         # FedAvg: weighted average of all client updates
         if len(arrivals) == 0:
@@ -245,6 +252,8 @@ class Server:
         for atime, n_samples, params in sorted_arrivals:
             weight = n_samples / total_samples
             weighted_sum += weight * params
+            # Track upload cost (client sends parameters to server)
+            self.total_upload_mb += model_size_mb
         
         self.global_params = weighted_sum
         return
@@ -338,10 +347,16 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
                 c.battery = min(100.0, c.battery + np.random.uniform(0, 5))
         
         # Store training round stats (without evaluation)
-        rounds_stats.append({"round": rnd, "type": "training", "accepted": len(selected), "rejected": len(rejected),
-                              "arrivals": len(arrivals), "client_eval_acc": None})
+        total_comm_mb = server.total_download_mb + server.total_upload_mb
+        total_comm_gb = total_comm_mb / 1024.0
+        download_pct = (server.total_download_mb / total_comm_mb * 100.0) if total_comm_mb > 0 else 0.0
+        upload_pct = (server.total_upload_mb / total_comm_mb * 100.0) if total_comm_mb > 0 else 0.0
+
+        rounds_stats.append({"round": rnd, "accepted": len(selected), "rejected": len(rejected),
+                  "arrivals": len(arrivals), "client_eval_acc": None,
+                  "total_comm_gb": total_comm_gb, "download_pct": download_pct, "upload_pct": upload_pct})
         global_history.append(server.global_params.copy())
-        
+
         print(f"  arrivals={len(arrivals):3d}")
         
         # -------- Evaluation Round (every eval_interval training rounds) --------
@@ -365,7 +380,7 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
                 print(f"  Client-based eval_acc={client_eval_acc:.4f} (weighted by {len(eval_selected)} clients)")
                 last_eval_acc = client_eval_acc
             print()
-            
+
             # Check convergence based on client evaluation accuracy
             if client_eval_acc is not None and client_eval_acc >= desired_acc:
                 print(f"Desired accuracy {desired_acc} reached at round {rnd} (client-based evaluation)")
@@ -381,26 +396,86 @@ server, clients, stats_df, global_history = run_simulation(num_clients=1000, cli
                                                            eval_interval=10)
 print(global_history[-1]) # global parameters after every round of federated learning.
 
+# ---------- Communication Cost Summary ----------
+total_comm_mb = (server.total_download_mb + server.total_upload_mb)
+total_comm_gb = total_comm_mb / 1024.0
+download_pct = (server.total_download_mb / total_comm_mb * 100.0) if total_comm_mb > 0 else 0.0
+upload_pct = (server.total_upload_mb / total_comm_mb * 100.0) if total_comm_mb > 0 else 0.0
+avg_per_round_gb = total_comm_gb / len(stats_df)
+
+print(f"\n{'='*60}")
+print(f"Communication Cost Summary:")
+print(f"{'='*60}")
+print(f"Total Communication Cost:            {total_comm_gb:.4f} GB")
+print(f"Download Percentage of Total:        {download_pct:.2f}%")
+print(f"Upload Percentage of Total:          {upload_pct:.2f}%")
+print(f"Average per Round:                   {avg_per_round_gb:.4f} GB")
+print(f"{'='*60}\n")
+
 # ---------- Plots and brief summaries ----------
 # Filter to only rounds with evaluation data
 eval_stats = stats_df[stats_df['client_eval_acc'].notna()].copy()
 
-plt.figure(figsize=(12,5))
-plt.subplot(1,2,1)
+plt.subplot(2,2,2)
 if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
     plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='o', label='Client eval_acc (weighted)', linewidth=2, color='blue')
 plt.xlabel("Training Round")
 plt.ylabel("Accuracy")
-plt.title("FL@Scale-like simulation: Client-Based Accuracy (Evaluated every 10 rounds)")
+plt.title("Client-Based Accuracy (Evaluated every 10 rounds)")
 plt.grid(True)
 plt.legend()
 
-plt.subplot(1,2,2)
-plt.plot(stats_df['round'], stats_df['arrivals'], marker='o', color='green')
+# plt.subplot(1,2,2)
+# plt.plot(stats_df['round'], stats_df['arrivals'], marker='o', color='green')
+# plt.xlabel("Training Round")
+# plt.ylabel("Successful Arrivals")
+# plt.title("Successful Client Arrivals per Round")
+# plt.grid(True)
+# plt.tight_layout()
+
+# Communication cost plot
+# plt.figure(figsize=(12,5))
+plt.subplot(2,2,3)
+plt.plot(stats_df['round'], stats_df['total_comm_gb'], marker='o', color='purple', linewidth=2)
 plt.xlabel("Training Round")
-plt.ylabel("Successful Arrivals")
-plt.title("Successful Client Arrivals per Round")
+plt.ylabel("Cumulative Communication Cost (GB)")
+plt.title("Total Communication Cost Over Time")
 plt.grid(True)
+
+# plt.subplot(1,2,2)
+# plt.plot(stats_df['round'], stats_df['total_download_mb'], marker='o', label='Download (Server→Clients)', color='blue')
+# plt.plot(stats_df['round'], stats_df['total_upload_mb'], marker='s', label='Upload (Clients→Server)', color='red')
+# plt.xlabel("Training Round")
+# plt.ylabel("Cumulative Data Transfer (MB)")
+# plt.title("Download vs Upload Communication Cost")
+# plt.legend()
+# plt.grid(True)
+# plt.tight_layout()
+
+# Accuracy vs Communication Cost plot
+# plt.figure(figsize=(10,6))
+plt.subplot(2,2,4)
+if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
+    plt.plot(eval_stats['total_comm_gb'], eval_stats['client_eval_acc'], marker='o', 
+             linewidth=2, markersize=8, color='darkgreen')
+    plt.xlabel("Total Communication Cost (GB)", fontsize=12)
+    plt.ylabel("Client Evaluation Accuracy", fontsize=12)
+    plt.title("Accuracy vs Communication Cost", fontsize=14, fontweight='bold')
+    plt.grid(True, alpha=0.3)
+    # Add annotations for first and last points
+    if len(eval_stats) > 0:
+        first_row = eval_stats.iloc[0]
+        last_row = eval_stats.iloc[-1]
+        plt.annotate(f'Round {int(first_row["round"])}\nAcc: {first_row["client_eval_acc"]:.3f}',
+                    xy=(first_row['total_comm_gb'], first_row['client_eval_acc']),
+                    xytext=(10, -20), textcoords='offset points',
+                    bbox=dict(boxstyle='round,pad=0.5', fc='yellow', alpha=0.7),
+                    arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'))
+        plt.annotate(f'Round {int(last_row["round"])}\nAcc: {last_row["client_eval_acc"]:.3f}',
+                    xy=(last_row['total_comm_gb'], last_row['client_eval_acc']),
+                    xytext=(10, 10), textcoords='offset points',
+                    bbox=dict(boxstyle='round,pad=0.5', fc='lightblue', alpha=0.7),
+                    arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'))
 plt.tight_layout()
 plt.show()
 
