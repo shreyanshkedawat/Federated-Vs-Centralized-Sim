@@ -17,59 +17,32 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
 import matplotlib.pyplot as plt
 import pandas as pd
-np.random.seed(42)
+from model import predict, local_update, generate_client_data_from_cifar, sigmoid  # reuse model abstractions
+np.random.seed(40)
 
-# ---------- Utility functions & simple logistic model ----------
-def sigmoid(x): 
-    return 1 / (1 + np.exp(-x))
+# ---------- Data generation (CIFAR-5) ----------
+def generate_client_data(n_samples=50, train = True):
+    """Generate client data from CIFAR-10 (5-class subset)."""
+    return generate_client_data_from_cifar(n_samples=n_samples, train=train)
 
-def predict_proba(params, X):
-    w, b = params[:-1], params[-1]
-    return sigmoid(X.dot(w) + b)
-
-def predict(params, X):
-    return (predict_proba(params, X) >= 0.5).astype(int)
-
-def local_sgd(params, X, y, lr=0.1, epochs=1):
-    # simple SGD-like batch updates for reproducibility
-    params = params.copy()
-    w, b = params[:-1], params[-1]
-    for _ in range(epochs):
-        probs = sigmoid(X.dot(w) + b)
-        grad_w = X.T.dot(probs - y) / max(1, len(y))
-        grad_b = np.mean(probs - y)
-        w -= lr * grad_w
-        b -= lr * grad_b
-    return np.concatenate([w, np.array([b])])
-
-# ---------- Data generation ----------
-def generate_client_data(n_samples=50, balanced=True, center_shift=1):
-    if balanced:
-        n0 = n_samples // 2
-        n1 = n_samples - n0
-    else:
-        p = np.random.beta(2,5)
-        n1 = int(n_samples * p)
-        n0 = n_samples - n1
-    X0 = np.random.normal(loc=[-center_shift,-center_shift], scale=1.0, size=(n0,2))
-    X1 = np.random.normal(loc=[center_shift,center_shift], scale=1.0, size=(n1,2))
-    X = np.vstack([X0, X1]) if len(X0) and len(X1) else np.vstack([X0, X1])
-    y = np.concatenate([np.zeros(n0), np.ones(n1)])
-    perm = np.random.permutation(len(y))
-    return X[perm], y[perm]
-
-def plot_generated(X,y):
-    plt.figure(figsize=(12,7))
-    plt.subplot(2,2,1)
-    plt.scatter(X[:,0], X[:,1], c=y, s=40)
-    plt.title("Generated Data is Like")
-    plt.xlabel("Feature 1")
-    plt.ylabel("Feature 2")
-    plt.grid(True)
+def plot_generated(X, y):
+    """Visualize sample CIFAR-5 images."""
+    plt.figure(figsize=(12, 7))
+    sample_size = min(20, len(X))
+    sample_idx = np.random.choice(len(X), sample_size, replace=False)
+    for i in range(min(20, sample_size)):
+        idx = sample_idx[i]
+        img = X[idx].reshape(32, 32, 3)  # Reshape flattened CIFAR image
+        plt.subplot(4, 5, i+1)
+        plt.imshow(img)
+        plt.title(f"L:{int(y[idx])}")
+        plt.axis('off')
+    plt.suptitle("Sample CIFAR-5 Client Data (cat,deer,dog,frog,horse)")
+    plt.tight_layout()
 
 # ---------- Client definition (follows profile: battery, conn type, compute, availability, local data) ----------
 class Client:
-    def __init__(self, cid):
+    def __init__(self, cid, for_training):
         self.id = cid
         self.battery = np.clip(np.random.beta(1.3,2.2), 0.01, 1.0) * 100  # fraction 0-1 * 100
         # print(self.battery)
@@ -95,9 +68,10 @@ class Client:
             self.memory_mb = np.random.choice([450,650,850])
         self.online_prob = np.clip(np.random.beta(2,3), 0.01, 0.99)
         n_samples = np.random.randint(20, 120)
-        self.X, self.y = generate_client_data(n_samples=n_samples)
+        self.X, self.y = generate_client_data(n_samples=n_samples, train = for_training)
         # Stats bookkeeping
         self.last_seen_round = None
+        print(self.id, end=" ")
     
     def check_in(self):
         # returns True if device checks in (online) at selection time
@@ -144,14 +118,9 @@ class Client:
             return {"status": "failed", "finish_time": None, "params": None, "n_samples": len(self.y)}
         # If reaches here, training completes successfully
         # Perform actual local update (deterministic given seed/state)
-        updated_params = local_sgd(self.current_params, self.X, self.y, lr=self.current_config.get("lr", 0.1),
-                                   epochs=effective_epochs)
+        updated_params = local_update(self.current_params, self.X, self.y, lr=self.current_config.get("lr", 0.1),
+                                       epochs=effective_epochs)
         return {"status": "success", "finish_time": finish_time, "params": updated_params, "n_samples": len(self.y)}
-    
-    def receive_new_data(self, n_new=5):
-        X_new, y_new = generate_client_data(n_samples=n_new)
-        self.X = np.vstack([self.X, X_new])
-        self.y = np.concatenate([self.y, y_new])
     
     def evaluate_model(self, params):
         # Evaluate given model parameters on client's local data
@@ -164,14 +133,15 @@ class Client:
 
 # ---------- Server (holds checkpoint, selection logic, aggregation) ----------
 class Server:
-    def __init__(self, clients, checkpoint_path="checkpoint.pkl"):
-        self.clients = clients
+    def __init__(self, checkpoint_path="checkpoint.pkl"):
         self.checkpoint_path = checkpoint_path
         # Generate small dataset just for visualization and initialization
         X_init, y_init = generate_client_data(n_samples=200)
         plot_generated(X_init, y_init)
         # initialize global model (train a small skeleton on init data)
+        # X_init is now (200, 3072) for CIFAR-5, so params will be (3073,) = 3072 weights + 1 bias
         self.global_params = self._init_skeleton(X_init, y_init)
+        print(f"Initialized global model with {len(self.global_params)} parameters")
         print(self.global_params)
         self._save_checkpoint()
         # Communication cost tracking (in MB)
@@ -179,7 +149,9 @@ class Server:
         self.total_upload_mb = 0.0    # Clients -> Server (parameter updates)
     
     def _init_skeleton(self, X, y):
-        params = np.zeros(3)
+        # Initialize params based on feature dimension (CIFAR-5: 3072 features + 1 bias = 3073)
+        n_features = X.shape[1]
+        params = np.zeros(n_features + 1)
         lr = 0.001
         initial_steps = 5 # initial steps shouldn't be large (such as 300) for such a simple model, else there is no need for training further
         for _ in range(initial_steps):
@@ -200,15 +172,9 @@ class Server:
         with open(self.checkpoint_path, "rb") as f:
             return pickle.load(f)
     
-    def select_clients(self, num_to_select, battery_threshold=10, selection_bias=None, exclude_ids=None):
+    def select_clients(self, clients, num_to_select, battery_threshold=10, selection_bias=None):
         # Step 1: accept devices that check in and meet battery threshold
-        # exclude_ids: list of client IDs to exclude from selection (for evaluation rounds)
-        if exclude_ids is None:
-            exclude_ids = set()
-        else:
-            exclude_ids = set(exclude_ids)
-        
-        checkins = [c for c in self.clients if c.check_in() and c.battery >= battery_threshold and c.id not in exclude_ids]
+        checkins = [c for c in clients if c.check_in() and c.battery >= battery_threshold]
         # For fairness we may reject some devices explicitly (simulate "come back later")
         if len(checkins) == 0:
             return [], []
@@ -249,7 +215,7 @@ class Server:
         total_samples = sum(n_samples for _, n_samples, _ in sorted_arrivals)
         weighted_sum = np.zeros_like(self.global_params)
         
-        for atime, n_samples, params in sorted_arrivals:
+        for _ , n_samples, params in sorted_arrivals:
             weight = n_samples / total_samples
             weighted_sum += weight * params
             # Track upload cost (client sends parameters to server)
@@ -283,15 +249,19 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
     # reporting_window (seconds simulated) defines how long server waits for arrivals in a round
     # eval_interval: perform evaluation every N training rounds
     # eval_clients_per_round: number of clients to use for evaluation
-    clients = [Client(i) for i in range(num_clients)]
-    server = Server(clients)
+    clients = [Client(i, for_training=True) for i in range(num_clients)]
+    # Create a distinct pool of clients used only for evaluation
+    eval_pool_offset = num_clients
+    eval_pool_size = max(300, int(0.3 * num_clients))
+    eval_pool = [Client(eval_pool_offset + i, False) for i in range(eval_pool_size)]
+    server = Server()
     rounds_stats = []
     global_history = []
     last_eval_acc = None  # Track last evaluation accuracy for convergence check
     
     for rnd in range(1, max_rounds+1):
         # -------- Step 1: Selection (devices check-in) --------
-        selected, rejected = server.select_clients(num_to_select=clients_per_round, battery_threshold=10)
+        selected, rejected = server.select_clients(clients, num_to_select=clients_per_round, battery_threshold=10)
         
         # Log selection counts and rejections
         print(f"Training Round {rnd}: {len(selected)} accepted, {len(rejected)} rejected")
@@ -305,8 +275,8 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
             "local_epochs": 3,  # Increased from 1 for better local updates
             "lr": 0.05,
             "base_epoch_time": 5.0, # time taken for 1 epoch of training to complete done by a regular device
-            "model_size_mb": 20,  # in MB, tiny model for logistic regression (actual size for logistic regression is way lower, assume another model whoose size is around 20 MB is used for training), used for upload time simulation
             "model_memory_mb": 20 * 7,  # max memory requirement in MB for model training, Unpacked. Usually 5-10 times the model_size
+            "model_size_mb": 20,  # in MB, tiny model for logistic regression (actual size for logistic regression is way lower, assume another model whoose size is around 20 MB is used for training), used for upload time simulation
             "round_deadline": reporting_window  # seconds simulated
         }
         server.send_model_and_configuration(selected, global_model, config)
@@ -338,7 +308,6 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
         # -------- Post-round bookkeeping: send new data to selected clients and update their last_seen --------
         selected_ids = [c.id for c in selected]
         for c in selected:
-            c.receive_new_data(n_new=np.random.randint(2,8))
             c.last_seen_round = rnd
         # small battery regeneration/decay for devices not selected
         for c in clients:
@@ -362,23 +331,48 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
         # -------- Evaluation Round (every eval_interval training rounds) --------
         if rnd % eval_interval == 0:
             print(f"\n=== Evaluation Round after Training Round {rnd} ===")
-            # Select different clients for evaluation (exclude those used in recent training)
+            # Select clients from a separate evaluation pool to avoid data leakage
             eval_selected, eval_rejected = server.select_clients(
-                num_to_select=eval_clients_per_round, 
-                battery_threshold=10, 
-                exclude_ids=selected_ids
+                eval_pool,
+                num_to_select=eval_clients_per_round,
+                battery_threshold=10,
             )
-            print(f"Evaluation: {len(eval_selected)} clients selected, {len(eval_rejected)} rejected")
-            
-            # Perform weighted evaluation with selected clients
-            client_eval_acc = server.evaluate_with_clients(eval_selected)
-            
+            print(f"Evaluation: {len(eval_selected)} clients selected, {len(eval_rejected)} rejected (from separate eval pool)")
+
+            # Send current global model to evaluation clients
+            eval_config = {
+                "model_size_mb": 20,
+                "round_deadline": reporting_window
+            }
+            server.send_model_and_configuration(eval_selected, server._load_checkpoint(), eval_config)
+
+            # Simulate evaluation arrivals: clients evaluate the model locally and 'report' within deadline
+            current_time = 0.0
+            eval_arrivals = []  # (arrival_time, n_samples, accuracy)
+            for c in eval_selected:
+                # Simulate only network/latency time for sending result back
+                finish_time = current_time + (c.latency / 1000.0)
+                if finish_time - current_time <= reporting_window:
+                    acc, n_samples = c.evaluate_model(server.global_params)
+                    eval_arrivals.append((finish_time, n_samples, acc))
+
+            # Aggregate weighted accuracy by arrivals
+            if len(eval_arrivals) > 0:
+                eval_arrivals = sorted(eval_arrivals, key=lambda x: x[0])
+                total_samples = sum(n for _, n, _ in eval_arrivals)
+                weighted_acc = sum(acc * n for _, n, acc in eval_arrivals) / total_samples if total_samples > 0 else None
+                client_eval_acc = weighted_acc
+            else:
+                client_eval_acc = None
+
             # Update the last training round stats with evaluation results
             rounds_stats[-1]["client_eval_acc"] = client_eval_acc
-            
+
             if client_eval_acc is not None:
-                print(f"  Client-based eval_acc={client_eval_acc:.4f} (weighted by {len(eval_selected)} clients)")
+                print(f"  Client-based eval_acc={client_eval_acc:.4f} (weighted by {len(eval_arrivals)} arrivals)")
                 last_eval_acc = client_eval_acc
+            else:
+                print("  No eval arrivals within deadline.")
             print()
 
             # Check convergence based on client evaluation accuracy
@@ -416,7 +410,8 @@ print(f"{'='*60}\n")
 # Filter to only rounds with evaluation data
 eval_stats = stats_df[stats_df['client_eval_acc'].notna()].copy()
 
-plt.subplot(2,2,2)
+plt.figure(figsize=(12, 7))
+plt.subplot(2,2,1)
 if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
     plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='o', label='Client eval_acc (weighted)', linewidth=2, color='blue')
 plt.xlabel("Training Round")
@@ -425,36 +420,16 @@ plt.title("Client-Based Accuracy (Evaluated every 10 rounds)")
 plt.grid(True)
 plt.legend()
 
-# plt.subplot(1,2,2)
-# plt.plot(stats_df['round'], stats_df['arrivals'], marker='o', color='green')
-# plt.xlabel("Training Round")
-# plt.ylabel("Successful Arrivals")
-# plt.title("Successful Client Arrivals per Round")
-# plt.grid(True)
-# plt.tight_layout()
-
 # Communication cost plot
-# plt.figure(figsize=(12,5))
-plt.subplot(2,2,3)
+plt.subplot(2,2,2)
 plt.plot(stats_df['round'], stats_df['total_comm_gb'], marker='o', color='purple', linewidth=2)
 plt.xlabel("Training Round")
 plt.ylabel("Cumulative Communication Cost (GB)")
 plt.title("Total Communication Cost Over Time")
 plt.grid(True)
 
-# plt.subplot(1,2,2)
-# plt.plot(stats_df['round'], stats_df['total_download_mb'], marker='o', label='Download (Server→Clients)', color='blue')
-# plt.plot(stats_df['round'], stats_df['total_upload_mb'], marker='s', label='Upload (Clients→Server)', color='red')
-# plt.xlabel("Training Round")
-# plt.ylabel("Cumulative Data Transfer (MB)")
-# plt.title("Download vs Upload Communication Cost")
-# plt.legend()
-# plt.grid(True)
-# plt.tight_layout()
-
 # Accuracy vs Communication Cost plot
-# plt.figure(figsize=(10,6))
-plt.subplot(2,2,4)
+plt.subplot(2,2,3)
 if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
     plt.plot(eval_stats['total_comm_gb'], eval_stats['client_eval_acc'], marker='o', 
              linewidth=2, markersize=8, color='darkgreen')

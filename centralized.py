@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
+from model import generate_client_data_from_cifar
 
 np.random.seed(42)
 
@@ -42,20 +43,9 @@ def gd_step(params, X, y, lr=0.05, epochs=1):
     return np.concatenate([w, np.array([b])])
 
 
-def generate_client_data(n_samples=50, balanced=True, center_shift=1.0):
-    if balanced:
-        n0 = n_samples // 2
-        n1 = n_samples - n0
-    else:
-        p = np.random.beta(2, 5)
-        n1 = int(n_samples * p)
-        n0 = n_samples - n1
-    X0 = np.random.normal(loc=[-center_shift, -center_shift], scale=1.0, size=(n0, 2))
-    X1 = np.random.normal(loc=[center_shift, center_shift], scale=1.0, size=(n1, 2))
-    X = np.vstack([X0, X1]) if len(X0) and len(X1) else np.vstack([X0, X1])
-    y = np.concatenate([np.zeros(n0), np.ones(n1)])
-    perm = np.random.permutation(len(y))
-    return X[perm], y[perm]
+def generate_client_data(n_samples=50, **kwargs):
+    """Wrapper to generate CIFAR-5 data for centralized learning."""
+    return generate_client_data_from_cifar(n_samples=n_samples, train=True)
 
 
 def bytes_to_gb(n_bytes: int) -> float:
@@ -67,7 +57,7 @@ class Client:
     def __init__(self, cid):
         self.id = cid
         n_samples = np.random.randint(20, 120)
-        self.X, self.y = generate_client_data(n_samples=n_samples)
+        self.X, self.y = generate_client_data(n_samples=n_samples)  # Now returns CIFAR-5 data
         self.deployed_model = None  # Will store model parameters after deployment
     
     def receive_model(self, model_params):
@@ -87,7 +77,8 @@ class Client:
 # ---- Central Server ----
 class CentralServer:
     def __init__(self):
-        self.params = np.zeros(3)  # 2 weights + 1 bias
+        # CIFAR-5 flattened images are 3072 features, so params = 3072 weights + 1 bias = 3073
+        self.params = np.zeros(3073)
         self.total_upload_gb = 0.0
         self.total_download_gb = 0.0  # Track model deployment cost
         self.X_train = None
