@@ -17,28 +17,47 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
 import matplotlib.pyplot as plt
 import pandas as pd
-from model import predict, local_update, generate_client_data_from_cifar, sigmoid  # reuse model abstractions
-np.random.seed(40)
+from model import generate_client_data_from_cifar, plot_generated  # reuse model abstractions
+np.random.seed(42)
+
+# Multi-class classification helpers
+def softmax(logits):
+    """Numerically stable softmax."""
+    exp_logits = np.exp(logits - np.max(logits, axis=1, keepdims=True))
+    return exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+
+def predict_multiclass(params, X, num_classes=5):
+    """Multi-class prediction using softmax."""
+    n_features = X.shape[1]
+    W = params[:n_features * num_classes].reshape(n_features, num_classes)
+    b = params[n_features * num_classes:]
+    logits = X.dot(W) + b
+    return np.argmax(logits, axis=1)
+
+def local_update(params, X, y, lr=0.1, epochs=1, num_classes=5):
+    """Multi-class softmax local update for federated learning."""
+    params = params.copy()
+    n_features = X.shape[1]
+    W = params[:n_features * num_classes].reshape(n_features, num_classes)
+    b = params[n_features * num_classes:]
+    
+    for _ in range(epochs):
+        logits = X.dot(W) + b
+        probs = softmax(logits)
+        y_onehot = np.zeros((len(y), num_classes))
+        y_onehot[np.arange(len(y)), y.astype(int)] = 1
+        grad_logits = (probs - y_onehot) / len(y)
+        grad_W = X.T.dot(grad_logits)
+        grad_b = np.sum(grad_logits, axis=0)
+        W -= lr * grad_W
+        b -= lr * grad_b
+    
+    return np.concatenate([W.flatten(), b])
 
 # ---------- Data generation (CIFAR-5) ----------
 def generate_client_data(n_samples=50, train = True):
     """Generate client data from CIFAR-10 (5-class subset)."""
     return generate_client_data_from_cifar(n_samples=n_samples, train=train)
-
-def plot_generated(X, y):
-    """Visualize sample CIFAR-5 images."""
-    plt.figure(figsize=(12, 7))
-    sample_size = min(20, len(X))
-    sample_idx = np.random.choice(len(X), sample_size, replace=False)
-    for i in range(min(20, sample_size)):
-        idx = sample_idx[i]
-        img = X[idx].reshape(32, 32, 3)  # Reshape flattened CIFAR image
-        plt.subplot(4, 5, i+1)
-        plt.imshow(img)
-        plt.title(f"L:{int(y[idx])}")
-        plt.axis('off')
-    plt.suptitle("Sample CIFAR-5 Client Data (cat,deer,dog,frog,horse)")
-    plt.tight_layout()
 
 # ---------- Client definition (follows profile: battery, conn type, compute, availability, local data) ----------
 class Client:
@@ -71,7 +90,7 @@ class Client:
         self.X, self.y = generate_client_data(n_samples=n_samples, train = for_training)
         # Stats bookkeeping
         self.last_seen_round = None
-        print(self.id, end=" ")
+        # print(self.id, end=" ")
     
     def check_in(self):
         # returns True if device checks in (online) at selection time
@@ -119,7 +138,7 @@ class Client:
         # If reaches here, training completes successfully
         # Perform actual local update (deterministic given seed/state)
         updated_params = local_update(self.current_params, self.X, self.y, lr=self.current_config.get("lr", 0.1),
-                                       epochs=effective_epochs)
+                                       epochs=effective_epochs, num_classes=5)
         return {"status": "success", "finish_time": finish_time, "params": updated_params, "n_samples": len(self.y)}
     
     def evaluate_model(self, params):
@@ -127,40 +146,46 @@ class Client:
         # Returns accuracy and number of samples
         if len(self.y) == 0:
             return 0.0, 0
-        predictions = predict(params, self.X)
+        predictions = predict_multiclass(params, self.X, num_classes=5)
         acc = accuracy_score(self.y, predictions)
         return acc, len(self.y)
 
 # ---------- Server (holds checkpoint, selection logic, aggregation) ----------
 class Server:
-    def __init__(self, checkpoint_path="checkpoint.pkl"):
+    def __init__(self, checkpoint_path="checkpoint.pkl", num_classes=5):
         self.checkpoint_path = checkpoint_path
+        self.num_classes = num_classes
         # Generate small dataset just for visualization and initialization
         X_init, y_init = generate_client_data(n_samples=200)
         plot_generated(X_init, y_init)
         # initialize global model (train a small skeleton on init data)
-        # X_init is now (200, 3072) for CIFAR-5, so params will be (3073,) = 3072 weights + 1 bias
+        # X_init is now (200, 3072) for CIFAR-5, so params will be (15365,) = 3072*5 + 5 for 5-class softmax
         self.global_params = self._init_skeleton(X_init, y_init)
         print(f"Initialized global model with {len(self.global_params)} parameters")
-        print(self.global_params)
         self._save_checkpoint()
         # Communication cost tracking (in MB)
         self.total_download_mb = 0.0  # Server -> Clients (model distribution)
         self.total_upload_mb = 0.0    # Clients -> Server (parameter updates)
     
     def _init_skeleton(self, X, y):
-        # Initialize params based on feature dimension (CIFAR-5: 3072 features + 1 bias = 3073)
+        # Initialize params for multi-class softmax (3072 features × 5 classes + 5 biases = 15365)
         n_features = X.shape[1]
-        params = np.zeros(n_features + 1)
-        lr = 0.001
-        initial_steps = 5 # initial steps shouldn't be large (such as 300) for such a simple model, else there is no need for training further
+        params = np.random.randn(n_features * self.num_classes + self.num_classes) * 0.01
+        lr = 0.01
+        initial_steps = 5
         for _ in range(initial_steps):
-            w, b = params[:-1], params[-1]
-            probs = sigmoid(X.dot(w) + b)
-            grad_w = X.T.dot(probs - y) / len(y)
-            grad_b = np.mean(probs - y)
-            params[:-1] -= lr * grad_w
-            params[-1] -= lr * grad_b
+            W = params[:n_features * self.num_classes].reshape(n_features, self.num_classes)
+            b = params[n_features * self.num_classes:]
+            logits = X.dot(W) + b
+            probs = softmax(logits)
+            y_onehot = np.zeros((len(y), self.num_classes))
+            y_onehot[np.arange(len(y)), y.astype(int)] = 1
+            grad_logits = (probs - y_onehot) / len(y)
+            grad_W = X.T.dot(grad_logits)
+            grad_b = np.sum(grad_logits, axis=0)
+            W -= lr * grad_W
+            b -= lr * grad_b
+            params = np.concatenate([W.flatten(), b])
         return params
     
     def _save_checkpoint(self):
@@ -452,7 +477,18 @@ if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
                     bbox=dict(boxstyle='round,pad=0.5', fc='lightblue', alpha=0.7),
                     arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'))
 plt.tight_layout()
+
+# Save plots
+import os
+os.makedirs('results', exist_ok=True)
+plt.savefig('results/federated_learning_plots.png', dpi=300, bbox_inches='tight')
+print(f"\nSaved plots to: results/federated_learning_plots.png")
 plt.show()
 
+# Save statistics to CSV
+stats_df.to_csv('results/federated_stats.csv', index=False)
+print(f"Saved statistics to: results/federated_stats.csv")
+
 # Show last 10 round stats
+print("\nLast 10 rounds:")
 print(stats_df.tail(10))

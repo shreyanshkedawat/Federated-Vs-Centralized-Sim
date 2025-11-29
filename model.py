@@ -17,6 +17,7 @@ import torchvision
 from torchvision import transforms
 from torchvision.datasets import CIFAR10
 from PIL import Image
+import matplotlib.pyplot as plt
 
 # ---------- Lightweight helpers used by federated.py ----------
 
@@ -28,7 +29,7 @@ _CIFAR_TEST_CACHE: Optional[CIFAR10] = None
 def _get_cifar10_cached(train: bool, data_dir: str = './data') -> CIFAR10:
     """Load CIFAR-10 dataset once and cache."""
     global _CIFAR_TRAIN_CACHE, _CIFAR_TEST_CACHE
-    if train:
+    if train == True:
         if _CIFAR_TRAIN_CACHE is None:
             train_data_lst = []
             train_data = CIFAR10(root=data_dir, train=True, transform=None, download=True)
@@ -39,7 +40,7 @@ def _get_cifar10_cached(train: bool, data_dir: str = './data') -> CIFAR10:
                 train_data_lst.append((img_array, lbl)) 
             _CIFAR_TRAIN_CACHE = train_data_lst
         return _CIFAR_TRAIN_CACHE
-    else:
+    elif train == False:
         if _CIFAR_TEST_CACHE is None:
             test_data_lst = []
             test_data = CIFAR10(root=data_dir, train=False, transform=None, download=True)
@@ -50,7 +51,6 @@ def _get_cifar10_cached(train: bool, data_dir: str = './data') -> CIFAR10:
                 test_data_lst.append((img_array, lbl))
             _CIFAR_TEST_CACHE = test_data_lst
         return _CIFAR_TEST_CACHE
-
 
 def generate_client_data_from_cifar(n_samples: int = 50, train: bool = True, 
                                      data_dir: str = './data',
@@ -91,30 +91,22 @@ def generate_client_data_from_cifar(n_samples: int = 50, train: bool = True,
         y_list.append(label_to_new[lbl])
     return np.stack(X_list), np.array(y_list)
 
-def sigmoid(x: np.ndarray) -> np.ndarray:
-    return 1 / (1 + np.exp(-x))
 
 
-def predict_proba(params: np.ndarray, X: np.ndarray) -> np.ndarray:
-    w, b = params[:-1], params[-1]
-    return sigmoid(X.dot(w) + b)
-
-
-def predict(params: np.ndarray, X: np.ndarray) -> np.ndarray:
-    return (predict_proba(params, X) >= 0.5).astype(int)
-
-
-def local_update(params: np.ndarray, X: np.ndarray, y: np.ndarray, lr: float = 0.1, epochs: int = 1) -> np.ndarray:
-    """Vanilla SGD-style update compatible with existing federated simulation."""
-    params = params.copy()
-    w, b = params[:-1], params[-1]
-    for _ in range(epochs):
-        probs = sigmoid(X.dot(w) + b)
-        grad_w = X.T.dot(probs - y) / max(1, len(y))
-        grad_b = np.mean(probs - y)
-        w -= lr * grad_w
-        b -= lr * grad_b
-    return np.concatenate([w, np.array([b])])
+def plot_generated(X, y):
+    """Visualize sample CIFAR-5 images."""
+    plt.figure(figsize=(12, 7))
+    sample_size = min(20, len(X))
+    sample_idx = np.random.choice(len(X), sample_size, replace=False)
+    for i in range(min(20, sample_size)):
+        idx = sample_idx[i]
+        img = X[idx].reshape(32, 32, 3)  # Reshape flattened CIFAR image
+        plt.subplot(4, 5, i+1)
+        plt.imshow(img)
+        plt.title(f"L:{int(y[idx])}")
+        plt.axis('off')
+    plt.suptitle("Sample CIFAR-5 Client Data (cat,deer,dog,frog,horse)")
+    plt.tight_layout()
 
 
 # ---------- ResNet18 training (unchanged, callable via CLI) ----------
