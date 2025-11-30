@@ -1,0 +1,18 @@
+# Federated Learning Simulation Requirements
+# Python 3.13.1
+
+# Core numerical computing
+numpy==1.26.4
+
+# Data manipulation and analysis
+pandas==2.2.3
+
+# Machine learning utilities
+scikit-learn==1.6.1
+
+# Deep learning framework (for dataset loading)
+torch==2.6.0
+torchvision==0.21.0
+
+# Visualization
+matplotlib==3.10.1

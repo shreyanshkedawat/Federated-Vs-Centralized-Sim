@@ -9,7 +9,6 @@
 # - Stops when desired validation accuracy reached or max rounds
 #
 # NOTE: This is a simulation for educational/research use. Times are simulated (not wall-clock sleeps).
-# The code builds on a simple logistic model (2D input => binary classification).
 
 import numpy as np
 import pickle
@@ -17,7 +16,9 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
 import matplotlib.pyplot as plt
 import pandas as pd
-from model import generate_client_data_from_cifar, plot_generated  # reuse model abstractions
+import os
+from model import generate_samples_from_dataset, plot_generated, get_num_classes  # reuse model abstractions
+DATASET = 'femnist'  # choose from: cifar10, cifar5, mnist, femnist
 np.random.seed(42)
 
 # Multi-class classification helpers
@@ -26,7 +27,7 @@ def softmax(logits):
     exp_logits = np.exp(logits - np.max(logits, axis=1, keepdims=True))
     return exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
 
-def predict_multiclass(params, X, num_classes=5):
+def predict_multiclass(params, X, num_classes=62):
     """Multi-class prediction using softmax."""
     n_features = X.shape[1]
     W = params[:n_features * num_classes].reshape(n_features, num_classes)
@@ -34,7 +35,7 @@ def predict_multiclass(params, X, num_classes=5):
     logits = X.dot(W) + b
     return np.argmax(logits, axis=1)
 
-def local_update(params, X, y, lr=0.1, epochs=1, num_classes=5):
+def local_update(params, X, y, lr=0.1, epochs=1, num_classes=62):
     """Multi-class softmax local update for federated learning."""
     params = params.copy()
     n_features = X.shape[1]
@@ -54,10 +55,10 @@ def local_update(params, X, y, lr=0.1, epochs=1, num_classes=5):
     
     return np.concatenate([W.flatten(), b])
 
-# ---------- Data generation (CIFAR-5) ----------
-def generate_client_data(n_samples=50, train = True):
-    """Generate client data from CIFAR-10 (5-class subset)."""
-    return generate_client_data_from_cifar(n_samples=n_samples, train=train)
+# ---------- Data generation ----------
+def generate_client_data(n_samples=50, train=True):
+    """Generate client data from selected dataset."""
+    return generate_samples_from_dataset(dataset=DATASET, n_samples=n_samples, train=train)
 
 # ---------- Client definition (follows profile: battery, conn type, compute, availability, local data) ----------
 class Client:
@@ -138,7 +139,7 @@ class Client:
         # If reaches here, training completes successfully
         # Perform actual local update (deterministic given seed/state)
         updated_params = local_update(self.current_params, self.X, self.y, lr=self.current_config.get("lr", 0.1),
-                                       epochs=effective_epochs, num_classes=5)
+                                       epochs=effective_epochs, num_classes=62)
         return {"status": "success", "finish_time": finish_time, "params": updated_params, "n_samples": len(self.y)}
     
     def evaluate_model(self, params):
@@ -146,20 +147,22 @@ class Client:
         # Returns accuracy and number of samples
         if len(self.y) == 0:
             return 0.0, 0
-        predictions = predict_multiclass(params, self.X, num_classes=5)
+        predictions = predict_multiclass(params, self.X, num_classes=62)
         acc = accuracy_score(self.y, predictions)
         return acc, len(self.y)
 
 # ---------- Server (holds checkpoint, selection logic, aggregation) ----------
 class Server:
-    def __init__(self, checkpoint_path="checkpoint.pkl", num_classes=5):
+    def __init__(self, checkpoint_path="checkpoint.pkl", num_classes=None):
         self.checkpoint_path = checkpoint_path
-        self.num_classes = num_classes
+        self.num_classes = num_classes or get_num_classes(DATASET)
         # Generate small dataset just for visualization and initialization
         X_init, y_init = generate_client_data(n_samples=200)
+        os.makedirs('results', exist_ok=True)
         plot_generated(X_init, y_init)
+        plt.savefig(f"results/federated_initial_samples_{DATASET}.png", dpi=120)
         # initialize global model (train a small skeleton on init data)
-        # X_init is now (200, 3072) for CIFAR-5, so params will be (15365,) = 3072*5 + 5 for 5-class softmax
+        # X_init is now (200, 3072) for FEMNIST, so params will be (3072*62 + 62 = 190526) for 62-class softmax
         self.global_params = self._init_skeleton(X_init, y_init)
         print(f"Initialized global model with {len(self.global_params)} parameters")
         self._save_checkpoint()
@@ -168,7 +171,7 @@ class Server:
         self.total_upload_mb = 0.0    # Clients -> Server (parameter updates)
     
     def _init_skeleton(self, X, y):
-        # Initialize params for multi-class softmax (3072 features × 5 classes + 5 biases = 15365)
+        # Initialize params for multi-class softmax (3072 features × 62 classes + 62 biases = 190526)
         n_features = X.shape[1]
         params = np.random.randn(n_features * self.num_classes + self.num_classes) * 0.01
         lr = 0.01
@@ -270,7 +273,8 @@ class Server:
 
 # ---------- Simulation driver following the FL@Scale steps ----------
 def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
-                   desired_acc=0.90, reporting_window=15.0, eval_clients_per_round=100, eval_interval=10):
+                   desired_acc=0.90, reporting_window=15.0, eval_clients_per_round=100, eval_interval=10,
+                   patience=5):
     # reporting_window (seconds simulated) defines how long server waits for arrivals in a round
     # eval_interval: perform evaluation every N training rounds
     # eval_clients_per_round: number of clients to use for evaluation
@@ -283,6 +287,8 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
     rounds_stats = []
     global_history = []
     last_eval_acc = None  # Track last evaluation accuracy for convergence check
+    best_eval_acc = -np.inf
+    eval_no_improve = 0
     
     for rnd in range(1, max_rounds+1):
         # -------- Step 1: Selection (devices check-in) --------
@@ -404,13 +410,24 @@ def run_simulation(num_clients=1000, clients_per_round=120, max_rounds=60,
             if client_eval_acc is not None and client_eval_acc >= desired_acc:
                 print(f"Desired accuracy {desired_acc} reached at round {rnd} (client-based evaluation)")
                 break
+
+            # Early stopping for overfitting/no improvement based on evaluation accuracy
+            if client_eval_acc is not None:
+                if client_eval_acc > best_eval_acc:
+                    best_eval_acc = client_eval_acc
+                    eval_no_improve = 0
+                else:
+                    eval_no_improve += 1
+                if eval_no_improve >= patience:
+                    print(f"Early stopping: evaluation accuracy did not improve for {patience} evaluation rounds. Stopping at training round {rnd}.")
+                    break
     
     stats_df = pd.DataFrame(rounds_stats)
     return server, clients, stats_df, global_history
 
 # ---------- Run the simulation ----------
 server, clients, stats_df, global_history = run_simulation(num_clients=1000, clients_per_round=120,
-                                                           max_rounds=100, desired_acc=0.95,
+                                                           max_rounds=3000, desired_acc=0.70,
                                                            reporting_window=20.0, eval_clients_per_round=100,
                                                            eval_interval=10)
 print(global_history[-1]) # global parameters after every round of federated learning.
@@ -435,10 +452,11 @@ print(f"{'='*60}\n")
 # Filter to only rounds with evaluation data
 eval_stats = stats_df[stats_df['client_eval_acc'].notna()].copy()
 
+# Accuracy vs Training Rounds
 plt.figure(figsize=(12, 7))
 plt.subplot(2,2,1)
 if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
-    plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='o', label='Client eval_acc (weighted)', linewidth=2, color='blue')
+    plt.plot(eval_stats['round'], eval_stats['client_eval_acc'], marker='o', label='Client eval_acc (weighted)', linewidth=2, markersize=3, color='blue')
 plt.xlabel("Training Round")
 plt.ylabel("Accuracy")
 plt.title("Client-Based Accuracy (Evaluated every 10 rounds)")
@@ -447,7 +465,7 @@ plt.legend()
 
 # Communication cost plot
 plt.subplot(2,2,2)
-plt.plot(stats_df['round'], stats_df['total_comm_gb'], marker='o', color='purple', linewidth=2)
+plt.plot(stats_df['round'], stats_df['total_comm_gb'], marker='o', color='purple', linewidth=2, markersize=3)
 plt.xlabel("Training Round")
 plt.ylabel("Cumulative Communication Cost (GB)")
 plt.title("Total Communication Cost Over Time")
@@ -457,25 +475,29 @@ plt.grid(True)
 plt.subplot(2,2,3)
 if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
     plt.plot(eval_stats['total_comm_gb'], eval_stats['client_eval_acc'], marker='o', 
-             linewidth=2, markersize=8, color='darkgreen')
+             linewidth=2, markersize=3, color='darkgreen')
     plt.xlabel("Total Communication Cost (GB)", fontsize=12)
     plt.ylabel("Client Evaluation Accuracy", fontsize=12)
-    plt.title("Accuracy vs Communication Cost", fontsize=14, fontweight='bold')
-    plt.grid(True, alpha=0.3)
-    # Add annotations for first and last points
-    if len(eval_stats) > 0:
-        first_row = eval_stats.iloc[0]
-        last_row = eval_stats.iloc[-1]
-        plt.annotate(f'Round {int(first_row["round"])}\nAcc: {first_row["client_eval_acc"]:.3f}',
-                    xy=(first_row['total_comm_gb'], first_row['client_eval_acc']),
-                    xytext=(10, -20), textcoords='offset points',
-                    bbox=dict(boxstyle='round,pad=0.5', fc='yellow', alpha=0.7),
-                    arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'))
-        plt.annotate(f'Round {int(last_row["round"])}\nAcc: {last_row["client_eval_acc"]:.3f}',
-                    xy=(last_row['total_comm_gb'], last_row['client_eval_acc']),
-                    xytext=(10, 10), textcoords='offset points',
-                    bbox=dict(boxstyle='round,pad=0.5', fc='lightblue', alpha=0.7),
-                    arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'))
+    plt.title("Accuracy vs Communication Cost")
+    plt.grid(True)
+
+# Summary panel: total communication + final evaluation accuracy
+plt.subplot(2,2,4)
+plt.axis('off')
+final_eval_acc = None
+if len(eval_stats) > 0 and eval_stats['client_eval_acc'].notna().any():
+    final_eval_acc = float(eval_stats['client_eval_acc'].iloc[-1])
+summary_lines = [
+    f"Model: Softmax Regression (linear)",
+    f"Dataset: {DATASET}",
+    f"Clients: {len(clients)} | Rounds: {len(stats_df)}",
+    f"Total Upload (GB): {server.total_upload_mb/1024.0:.4f}",
+    f"Total Download (GB): {server.total_download_mb/1024.0:.4f}",
+    f"Total Communication (GB): {total_comm_gb:.4f}",
+    f"Avg per Round (GB): {avg_per_round_gb:.4f}",
+    f"Final Eval Accuracy: {final_eval_acc:.4f}" if final_eval_acc is not None else "Final Eval Accuracy: N/A",
+]
+plt.text(0.02, 0.98, "\n".join(summary_lines), va='top', ha='left', fontsize=12, family='monospace')
 plt.tight_layout()
 
 # Save plots

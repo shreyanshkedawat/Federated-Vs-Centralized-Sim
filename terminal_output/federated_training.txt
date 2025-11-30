@@ -1,0 +1,108 @@
+Initialized global model with 190526 parameters
+Training Round 1: 120 accepted, 244 rejected
+  arrivals= 50
+Training Round 2: 120 accepted, 220 rejected
+  arrivals= 53
+Training Round 3: 120 accepted, 276 rejected
+  arrivals= 44
+Training Round 4: 120 accepted, 252 rejected
+  arrivals= 56
+Training Round 5: 120 accepted, 265 rejected
+  arrivals= 44
+Training Round 6: 120 accepted, 286 rejected
+  arrivals= 53
+Training Round 7: 120 accepted, 284 rejected
+  arrivals= 44
+Training Round 8: 120 accepted, 279 rejected
+  arrivals= 52
+Training Round 9: 120 accepted, 296 rejected
+  arrivals= 52
+Training Round 10: 120 accepted, 265 rejected
+  arrivals= 51
+
+=== Evaluation Round after Training Round 10 ===
+Evaluation: 100 clients selected, 7 rejected (from separate eval pool)
+  Client-based eval_acc=0.4758 (weighted by 100 arrivals)
+
+Training Round 11: 120 accepted, 296 rejected
+  arrivals= 48
+Training Round 12: 120 accepted, 270 rejected
+  arrivals= 58
+Training Round 13: 120 accepted, 289 rejected
+  arrivals= 51
+Training Round 14: 120 accepted, 278 rejected
+  arrivals= 52
+Training Round 15: 120 accepted, 262 rejected
+  arrivals= 50
+Training Round 16: 120 accepted, 269 rejected
+  arrivals= 48
+Training Round 17: 120 accepted, 275 rejected
+  arrivals= 50
+Training Round 18: 120 accepted, 275 rejected
+  arrivals= 42
+Training Round 19: 120 accepted, 261 rejected
+  arrivals= 53
+Training Round 20: 120 accepted, 285 rejected
+  arrivals= 50
+
+.
+.
+.
+
+=== Evaluation Round after Training Round 2990 ===
+Evaluation: 100 clients selected, 5 rejected (from separate eval pool)
+  Client-based eval_acc=0.6918 (weighted by 100 arrivals)
+
+Training Round 2991: 120 accepted, 270 rejected
+  arrivals= 50
+Training Round 2992: 120 accepted, 266 rejected
+  arrivals= 52
+Training Round 2993: 120 accepted, 291 rejected
+  arrivals= 53
+Training Round 2994: 120 accepted, 266 rejected
+  arrivals= 59
+Training Round 2995: 120 accepted, 292 rejected
+  arrivals= 55
+Training Round 2996: 120 accepted, 270 rejected
+  arrivals= 58
+Training Round 2997: 120 accepted, 319 rejected
+  arrivals= 60
+Training Round 2998: 120 accepted, 285 rejected
+  arrivals= 62
+Training Round 2999: 120 accepted, 296 rejected
+  arrivals= 48
+Training Round 3000: 120 accepted, 264 rejected
+  arrivals= 51
+
+=== Evaluation Round after Training Round 3000 ===
+Evaluation: 100 clients selected, 1 rejected (from separate eval pool)
+  Client-based eval_acc=0.6991 (weighted by 100 arrivals)
+
+[-0.00164773  0.00329129 -0.01372527 ... -0.25797409 -0.11234249
+ -0.23314915]
+
+============================================================
+Communication Cost Summary:
+============================================================
+Total Communication Cost:            10637.0508 GB
+Download Percentage of Total:        71.50%
+Upload Percentage of Total:          28.50%
+Average per Round:                   3.5457 GB
+============================================================
+
+
+Saved plots to: results/federated_learning_plots.png
+Saved statistics to: results/federated_stats.csv
+
+Last 10 rounds:
+      round  accepted  rejected  arrivals  client_eval_acc  total_comm_gb  download_pct  upload_pct
+2990   2991       120       270        50              NaN   10604.277344     71.500850   28.499150
+2991   2992       120       266        52              NaN   10607.636719     71.500301   28.499699
+2992   2993       120       291        53              NaN   10611.015625     71.499621   28.500379
+2993   2994       120       266        59              NaN   10614.511719     71.498152   28.501848
+2994   2995       120       292        55              NaN   10617.929688     71.497210   28.502790
+2995   2996       120       270        58              NaN   10621.406250     71.495874   28.504126
+2996   2997       120       319        60              NaN   10624.921875     71.494276   28.505724
+2997   2998       120       285        62              NaN   10628.476562     71.492416   28.507584
+2998   2999       120       296        48              NaN   10631.757812     71.492396   28.507604
+2999   3000       120       264        51         0.699114   10635.097656     71.491983   28.508017

@@ -1,0 +1,60 @@
+============================================================
+CENTRALIZED LEARNING SIMULATION
+============================================================
+Step 1 (Data Collection): Uploaded 0.7890 GB from 1000 clients
+  Train samples: 48254, Val samples: 6894, Test samples: 13788
+
+Step 2 (Training): Running 3000 epochs on server (no client communication)...
+  Epoch  10: Train Acc=0.4332, Val Acc=0.4381
+  Epoch  20: Train Acc=0.4768, Val Acc=0.4836
+  Epoch  30: Train Acc=0.5132, Val Acc=0.5202
+  Epoch  40: Train Acc=0.5386, Val Acc=0.5474
+  Epoch  50: Train Acc=0.5571, Val Acc=0.5640
+  .
+  .
+  .
+  Epoch 1250: Train Acc=0.7033, Val Acc=0.6970
+  Epoch 1260: Train Acc=0.7034, Val Acc=0.6973
+  Epoch 1270: Train Acc=0.7037, Val Acc=0.6973
+  Epoch 1280: Train Acc=0.7040, Val Acc=0.6974
+  Epoch 1290: Train Acc=0.7042, Val Acc=0.6977
+  Epoch 1300: Train Acc=0.7044, Val Acc=0.6979
+  Epoch 1310: Train Acc=0.7046, Val Acc=0.6984
+  Epoch 1320: Train Acc=0.7049, Val Acc=0.6984
+  Epoch 1330: Train Acc=0.7050, Val Acc=0.6986
+  Epoch 1340: Train Acc=0.7052, Val Acc=0.6990
+  Epoch 1350: Train Acc=0.7054, Val Acc=0.6990
+  Epoch 1360: Train Acc=0.7056, Val Acc=0.6992
+  Epoch 1370: Train Acc=0.7058, Val Acc=0.6990
+  Epoch 1380: Train Acc=0.7060, Val Acc=0.6990
+  Epoch 1390: Train Acc=0.7062, Val Acc=0.6992
+  Epoch 1400: Train Acc=0.7062, Val Acc=0.6997
+
+Desired validation accuracy 0.7000 reached at epoch 1408. Stopping early.
+
+Step 3 (Deployment): Deployed model to 1000 clients
+  Model size: 20 MB
+  Total download cost: 19.531250 GB
+
+============================================================
+Communication Cost Summary (Centralized Learning)
+============================================================
+Upload (Clients→Server, Step 1):      0.7890 GB
+Training (Step 2):                     0.00 GB (local computation only)
+Download (Server→Clients, Step 3):     19.531250 GB
+Total Communication:                   20.3202 GB
+============================================================
+
+
+Saved plots to: results/centralized_learning_plots.png
+Saved statistics to: results/centralized_stats.csv
+
+Final Results:
+  Final Test Accuracy:        0.6921
+  Final Validation Accuracy:  0.7000
+  Final Train Accuracy:       0.7063
+  Total Epochs:               1408
+  Upload Communication:       0.7890 GB
+  Download Communication:     19.531250 GB
+  Total Communication:        20.3202 GB
+

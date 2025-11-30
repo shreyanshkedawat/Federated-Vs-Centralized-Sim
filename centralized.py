@@ -13,15 +13,16 @@ import pandas as pd
 import os
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
-from model import generate_client_data_from_cifar, predict, local_update, plot_generated
+from model import generate_samples_from_dataset, plot_generated, get_num_classes
+DATASET = 'femnist'  # choose from: cifar10, cifar5, mnist, femnist
 
 np.random.seed(42)
 
 # ---- Utilities ----
 
 def generate_client_data(n_samples=50, train = True):
-    """Generate client data from CIFAR-10 (5-class subset)."""
-    return generate_client_data_from_cifar(n_samples=n_samples, train=train)
+    """Generate client data from selected dataset."""
+    return generate_samples_from_dataset(dataset=DATASET, n_samples=n_samples, train=train)
 
 
 def softmax(logits):
@@ -30,7 +31,7 @@ def softmax(logits):
     return exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
 
 
-def predict_multiclass(params, X, num_classes=5):
+def predict_multiclass(params, X, num_classes=62):
     """Multi-class prediction using softmax."""
     n_features = X.shape[1]
     W = params[:n_features * num_classes].reshape(n_features, num_classes)
@@ -39,7 +40,7 @@ def predict_multiclass(params, X, num_classes=5):
     return np.argmax(logits, axis=1)
 
 
-def gd_step(params, X, y, lr=0.05, epochs=1, num_classes=5):
+def gd_step(params, X, y, lr=0.1, epochs=1, num_classes=62):
     """Gradient descent for multi-class softmax regression."""
     params = params.copy()
     n_features = X.shape[1]
@@ -76,7 +77,7 @@ class Client:
     def __init__(self, cid):
         self.id = cid
         n_samples = np.random.randint(20, 120)
-        self.X, self.y = generate_client_data(n_samples=n_samples)  # Now returns CIFAR-5 data
+        self.X, self.y = generate_client_data(n_samples=n_samples)  # Now returns FEMNIST data
         self.deployed_model = None  # Will store model parameters after deployment
         # print(self.id, end= " ")
     
@@ -86,15 +87,18 @@ class Client:
 
 # ---- Central Server ----
 class CentralServer:
-    def __init__(self, num_classes=5):
-        # Multi-class softmax: 3072 features × 5 classes + 5 biases = 15360 + 5 = 15365 parameters
-        self.num_classes = num_classes
+    def __init__(self, num_classes=None):
+        # Multi-class softmax parameters sized by selected dataset
+        self.num_classes = num_classes or get_num_classes(DATASET)
         n_features = 3072
-        self.params = np.random.randn(n_features * num_classes + num_classes) * 0.01
+        self.params = np.random.randn(n_features * self.num_classes + self.num_classes) * 0.01
         self.total_upload_gb = 0.0
         self.total_download_gb = 0.0  # Track model deployment cost
+        # Data splits
         self.X_train = None
         self.y_train = None
+        self.X_val = None
+        self.y_val = None
         self.X_test = None
         self.y_test = None
 
@@ -104,8 +108,9 @@ class CentralServer:
         self.total_upload_gb += bytes_to_gb(bytes_size)
         return bytes_to_gb(bytes_size)
 
-    def collect_all_data_from_clients(self, clients, test_size=0.2):
+    def collect_all_data_from_clients(self, clients, test_size=0.2, val_size=0.1):
         # Step 1: ONE-TIME DATA UPLOAD from all clients to server
+        # Creates train/val/test splits. test_size and val_size are proportions of full data.
         X_all = []
         y_all = []
         upload_gb = 0.0
@@ -115,34 +120,47 @@ class CentralServer:
             upload_gb += self._accumulate_upload_cost(c.X, c.y)
         X_all = np.vstack(X_all)
         y_all = np.concatenate(y_all)
-        # Split once; test set remains fixed
-        X_train, X_test, y_train, y_test = train_test_split(X_all, y_all, test_size=test_size, random_state=42, stratify=y_all)
+        # First split off test
+        X_train_val, X_test, y_train_val, y_test = train_test_split(
+            X_all, y_all, test_size=test_size, random_state=42, stratify=y_all
+        )
+        # Now split train_val into train and val; compute relative val fraction
+        relative_val = val_size / (1 - test_size)
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_train_val, y_train_val, test_size=relative_val, random_state=43, stratify=y_train_val
+        )
         self.X_train, self.y_train = X_train, y_train
+        self.X_val, self.y_val = X_val, y_val
         self.X_test, self.y_test = X_test, y_test
         print(f"Step 1 (Data Collection): Uploaded {upload_gb:.4f} GB from {len(clients)} clients")
-        print(f"  Training samples: {len(self.y_train)}, Test samples: {len(self.y_test)}")
+        print(f"  Train samples: {len(self.y_train)}, Val samples: {len(self.y_val)}, Test samples: {len(self.y_test)}")
         return upload_gb
 
-    def train_one_epoch(self, lr=0.05):
+    def train_one_epoch(self, lr=0.1):
         # Step 2: LOCAL SERVER TRAINING (no client communication)
         self.params = gd_step(self.params, self.X_train, self.y_train, lr=lr, epochs=1, num_classes=self.num_classes)
 
-    def evaluate(self):
-        if self.X_train is None:
+    def evaluate_train_val(self):
+        if self.X_train is None or self.X_val is None:
             return None, None
         train_acc = accuracy_score(self.y_train, predict_multiclass(self.params, self.X_train, num_classes=self.num_classes))
-        test_acc = accuracy_score(self.y_test, predict_multiclass(self.params, self.X_test, num_classes=self.num_classes)) if self.X_test is not None else None
-        return train_acc, test_acc
+        val_acc = accuracy_score(self.y_val, predict_multiclass(self.params, self.X_val, num_classes=self.num_classes))
+        return train_acc, val_acc
+
+    def evaluate_test(self):
+        if self.X_test is None:
+            return None
+        return accuracy_score(self.y_test, predict_multiclass(self.params, self.X_test, num_classes=self.num_classes))
     
     def deploy_model_to_clients(self, clients):
         """Step 3: Deploy trained model to all clients (download cost)"""
         # model_size_bytes = self.params.nbytes
-        model_size_mb = 30
+        model_size_mb = 20
         download_gb = 0.0
         
         for c in clients:
             c.receive_model(self.params)
-            download_gb += model_size_mb
+            download_gb += model_size_mb/1024
         
         self.total_download_gb = download_gb
         print(f"Step 3 (Deployment): Deployed model to {len(clients)} clients")
@@ -152,7 +170,7 @@ class CentralServer:
 
 
 # ---- Simulation Driver ----
-def run_centralized_simulation(num_clients=1000, num_epochs=50, lr=0.05, test_size=0.2):
+def run_centralized_simulation(num_clients=1000, num_epochs=50, lr=0.1, test_size=0.2, val_size=0.1, desired_acc=None, patience=10):
     """
     Standard Centralized Learning:
     - Step 1: ONE-TIME data upload from all clients (communication event)
@@ -166,40 +184,63 @@ def run_centralized_simulation(num_clients=1000, num_epochs=50, lr=0.05, test_si
     print("\n" + "="*60)
     print("CENTRALIZED LEARNING SIMULATION")
     print("="*60)
-    total_comm_gb = server.collect_all_data_from_clients(clients, test_size=test_size)
+    # Save a sample visualization of initial client data
+    os.makedirs('results', exist_ok=True)
+    sample_X, sample_y = generate_client_data(n_samples=40, train=True)
+    plot_generated(sample_X, sample_y)
+    plt.savefig(f"results/centralized_initial_samples_{DATASET}.png", dpi=120)
+    total_comm_gb = server.collect_all_data_from_clients(clients, test_size=test_size, val_size=val_size)
 
     # STEP 2: LOCAL SERVER TRAINING (no network communication)
     print(f"\nStep 2 (Training): Running {num_epochs} epochs on server (no client communication)...")
     epoch_stats = []
     
+    best_val_acc = -np.inf
+    epochs_no_improve = 0
     for epoch in range(1, num_epochs + 1):
         server.train_one_epoch(lr=lr)
-        train_acc, test_acc = server.evaluate()
-
+        train_acc, val_acc = server.evaluate_train_val()
         epoch_stats.append({
             "epoch": epoch,
             "total_comm_gb": total_comm_gb,  # Constant - no new communication
             "train_acc": train_acc,
-            "test_acc": test_acc,
+            "val_acc": val_acc,
         })
-        
         if epoch % 10 == 0:
-            print(f"  Epoch {epoch:3d}: Train Acc={train_acc:.4f}, Test Acc={test_acc:.4f}")
+            print(f"  Epoch {epoch:3d}: Train Acc={train_acc:.4f}, Val Acc={val_acc:.4f}")
+
+        # Early stopping for desired accuracy
+        if desired_acc is not None and val_acc is not None and val_acc >= desired_acc:
+            print(f"\nDesired validation accuracy {desired_acc:.4f} reached at epoch {epoch}. Stopping early.")
+            break
+
+        # # Early stopping for overfitting (no improvement in val_acc for 'patience' epochs)
+        # if val_acc is not None:
+        #     abs_tol = 1e-4
+        #     if (val_acc - best_val_acc) > abs_tol:
+        #         best_val_acc = val_acc
+        #         epochs_no_improve = 0
+        #     else:
+        #         epochs_no_improve += 1
+        #     if epochs_no_improve >= patience:
+        #         print(f"\nEarly stopping: Validation accuracy did not improve for {patience} consecutive epochs (possible overfitting). Stopping at epoch {epoch}.")
+        #         break
 
     stats_df = pd.DataFrame(epoch_stats)
+    final_test_acc = server.evaluate_test()
     
     # STEP 3: MODEL DEPLOYMENT (optional - download communication)
     print()
     download_gb = server.deploy_model_to_clients(clients)
     total_comm_gb_with_deployment = total_comm_gb + download_gb
     
-    return server, clients, stats_df, total_comm_gb, download_gb, total_comm_gb_with_deployment
+    return server, clients, stats_df, final_test_acc, total_comm_gb, download_gb, total_comm_gb_with_deployment
 
 
 # ---- Run + Plots ----
 if __name__ == "__main__":
-    server, clients, stats_df, upload_gb, download_gb, total_comm_gb = run_centralized_simulation(
-        num_clients=1000, num_epochs=50, lr=0.05, test_size=0.2
+    server, clients, stats_df, final_test_acc, upload_gb, download_gb, total_comm_gb = run_centralized_simulation(
+        num_clients=1000, num_epochs=3000, lr=0.1, test_size=0.2, val_size=0.1, desired_acc = 0.70
     )
 
     # Communication summary
@@ -213,20 +254,15 @@ if __name__ == "__main__":
     print(f"{'='*60}\n")
 
     # Plots
-    # (1) Data visualization - CIFAR-5 images
-    X_sam, y_sam = generate_client_data(n_samples=200) 
-    plot_generated(X_sam,y_sam)
-    
-    # Adjust layout for remaining plots
     plt.figure(figsize=(12, 8))
 
-    # (2) Accuracy vs epochs
+    # (2) Accuracy vs epochs (Train & Validation)
     plt.subplot(2, 2, 1)
-    plt.plot(stats_df["epoch"], stats_df["test_acc"], marker="o", color="blue", label="Test", markersize=4)
-    plt.plot(stats_df["epoch"], stats_df["train_acc"], marker="s", color="orange", alpha=0.7, label="Train", markersize=3)
+    plt.plot(stats_df["epoch"], stats_df["val_acc"], marker="o", color="orange", label="Validation", markersize=3)
+    plt.plot(stats_df["epoch"], stats_df["train_acc"], marker="s", color="blue", alpha=0.7, label="Train", markersize=3)
     plt.xlabel("Training Epoch (no communication)")
     plt.ylabel("Accuracy")
-    plt.title("Accuracy vs Epochs (Centralized)")
+    plt.title("Train & Validation Accuracy vs Epochs")
     plt.grid(True, alpha=0.3)
     plt.legend()
 
@@ -241,13 +277,33 @@ if __name__ == "__main__":
     plt.legend()
     plt.xlim(0, len(stats_df) + 1)
 
-    # (4) Accuracy vs communication (vertical line since comm is constant)
+    # (4) Validation Accuracy vs communication (constant comm) + final test point
     plt.subplot(2, 2, 3)
-    plt.plot(stats_df["total_comm_gb"], stats_df["test_acc"], marker="o", color="green", markersize=4)
+    plt.plot(stats_df["total_comm_gb"], stats_df["val_acc"], marker="o", color="orange", markersize=3, label="Validation")
+    # final test accuracy point
+    plt.scatter([total_comm_gb], [final_test_acc], color="green", marker="*", s=120, label=f"Final Test: {final_test_acc:.3f}")
     plt.xlabel("Total Communication (GB)")
-    plt.ylabel("Test Accuracy")
-    plt.title("Accuracy vs Communication (Centralized)")
+    plt.ylabel("Accuracy")
+    plt.title("Validation/Test Accuracy vs Communication")
     plt.grid(True, alpha=0.3)
+    plt.legend()
+
+    # (5) Summary panel: total communication + final test accuracy
+    plt.subplot(2, 2, 4)
+    plt.axis('off')
+    summary_lines = [
+        f"Model: Softmax Regression (linear)",
+        f"Dataset: {DATASET}",
+        f"Clients: {len(clients)} | Epochs: {len(stats_df)}",
+        f"Total Upload (GB): {upload_gb:.4f}",
+        f"Total Download (GB): {download_gb:.6f}",
+        f"Total Communication (GB): {total_comm_gb:.4f}",
+        f"Final Train Accuracy: {stats_df['train_acc'].iloc[-1]:.4f}",
+        f"Final Val Accuracy: {stats_df['val_acc'].iloc[-1]:.4f}",
+        f"Final Test Accuracy: {final_test_acc:.4f}",
+    ]
+    text = "\n".join(summary_lines)
+    plt.text(0.02, 0.98, text, va='top', ha='left', fontsize=12, family='monospace')
 
     plt.tight_layout()
     
@@ -262,7 +318,8 @@ if __name__ == "__main__":
     plt.show()
     
     print("\nFinal Results:")
-    print(f"  Final Test Accuracy:        {stats_df['test_acc'].iloc[-1]:.4f}")
+    print(f"  Final Test Accuracy:        {final_test_acc:.4f}")
+    print(f"  Final Validation Accuracy:  {stats_df['val_acc'].iloc[-1]:.4f}")
     print(f"  Final Train Accuracy:       {stats_df['train_acc'].iloc[-1]:.4f}")
     print(f"  Total Epochs:               {len(stats_df)}")
     print(f"  Upload Communication:       {upload_gb:.4f} GB")

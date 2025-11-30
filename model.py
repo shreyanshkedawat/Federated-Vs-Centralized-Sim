@@ -1,269 +1,149 @@
 """
-Model for federated simulation.
-Provides simple NumPy-based logistic model helpers so `federated.py` can import
-without large changes, while keeping the ResNet training script available via CLI.
+Unified data utilities supporting multiple vision datasets.
+
+Datasets supported (expand easily via DATASET_REGISTRY):
+    - cifar10  (10 classes, RGB 32x32)
+    - cifar5   (subset of CIFAR10: cat,deer,dog,frog,horse → 5 classes)
+    - mnist    (10 classes, grayscale 28x28 padded to 32x32, RGB expanded)
+    - femnist  (EMNIST byclass: 62 classes, grayscale 28x28 padded to 32x32, RGB expanded)
 """
 
-import os
-import argparse
 from typing import Tuple, List, Optional
-
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
-import torchvision
-from torchvision import transforms
-from torchvision.datasets import CIFAR10
-from PIL import Image
+from torchvision.datasets import CIFAR10, EMNIST, MNIST
 import matplotlib.pyplot as plt
 
-# ---------- Lightweight helpers used by federated.py ----------
+# ---------- Dataset Registry & Generic Client Sampling ----------
 
-# Global CIFAR cache to avoid repeated downloads
-_CIFAR_TRAIN_CACHE: Optional[CIFAR10] = None
-_CIFAR_TEST_CACHE: Optional[CIFAR10] = None
+DATASET_REGISTRY = {
+    "cifar10": {
+        "num_classes": 10,
+        "loader": lambda root, train: CIFAR10(root=root, train=train, transform=None, download=True),
+        "subset": None,  # use all classes
+        "channels": 3,
+        "size": (32, 32),
+        "expand_rgb": False,
+        "pad_to_32": False
+    },
+    "cifar5": {
+        "num_classes": 5,
+        "loader": lambda root, train: CIFAR10(root=root, train=train, transform=None, download=True),
+        "subset": [3, 4, 5, 6, 7],  # cat,deer,dog,frog,horse
+        "channels": 3,
+        "size": (32, 32),
+        "expand_rgb": False,
+        "pad_to_32": False
+    },
+    "mnist": {
+        "num_classes": 10,
+        "loader": lambda root, train: MNIST(root=root, train=train, transform=None, download=True),
+        "subset": None,
+        "channels": 1,
+        "size": (28, 28),
+        "expand_rgb": True,
+        "pad_to_32": True
+    },
+    "femnist": {
+        "num_classes": 62,
+        "loader": lambda root, train: EMNIST(root=root, split='byclass', train=train, transform=None, download=True),
+        "subset": None,
+        "channels": 1,
+        "size": (28, 28),
+        "expand_rgb": True,
+        "pad_to_32": True
+    }
+}
+
+# Simple cache per dataset & split
+_DATA_CACHE: dict = {name: {"train": None, "test": None} for name in DATASET_REGISTRY.keys()}
 
 
-def _get_cifar10_cached(train: bool, data_dir: str = './data') -> CIFAR10:
-    """Load CIFAR-10 dataset once and cache."""
-    global _CIFAR_TRAIN_CACHE, _CIFAR_TEST_CACHE
-    if train == True:
-        if _CIFAR_TRAIN_CACHE is None:
-            train_data_lst = []
-            train_data = CIFAR10(root=data_dir, train=True, transform=None, download=True)
-            for i in range(len(train_data)):
-                img, lbl = train_data[i]
-                img_array = np.array(img, dtype=np.float32) / 255.0  # normalize to [0,1]
-                img_array = img_array.reshape(-1)  # (32,32,3) -> (3072,)
-                train_data_lst.append((img_array, lbl)) 
-            _CIFAR_TRAIN_CACHE = train_data_lst
-        return _CIFAR_TRAIN_CACHE
-    elif train == False:
-        if _CIFAR_TEST_CACHE is None:
-            test_data_lst = []
-            test_data = CIFAR10(root=data_dir, train=False, transform=None, download=True)
-            for i in range(len(test_data)):
-                img, lbl = test_data[i]
-                img_array = np.array(img, dtype=np.float32) / 255.0  # normalize to [0,1]
-                img_array = img_array.reshape(-1)  # (32,32,3) -> (3072,)
-                test_data_lst.append((img_array, lbl))
-            _CIFAR_TEST_CACHE = test_data_lst
-        return _CIFAR_TEST_CACHE
+def _load_and_cache(dataset: str, train: bool, data_dir: str) -> List[Tuple[np.ndarray, int]]:
+    split_key = "train" if train else "test"
+    if _DATA_CACHE[dataset][split_key] is not None:
+        return _DATA_CACHE[dataset][split_key]
+    cfg = DATASET_REGISTRY[dataset]
+    ds = cfg["loader"](data_dir, train)
+    samples: List[Tuple[np.ndarray, int]] = []
+    subset = cfg["subset"]
+    for i in range(len(ds)):
+        img, lbl = ds[i]
+        if subset is not None and lbl not in subset:
+            continue
+        arr = np.array(img, dtype=np.float32) / 255.0
+        # Padding if required
+        if cfg["pad_to_32"]:
+            h, w = cfg["size"]
+            pad_h = 32 - h
+            pad_w = 32 - w
+            top = pad_h // 2
+            bottom = pad_h - top
+            left = pad_w // 2
+            right = pad_w - left
+            arr = np.pad(arr, ((top, bottom), (left, right)), constant_values=0)
+        # Expand grayscale to RGB if requested
+        if cfg["expand_rgb"] and arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        if arr.ndim == 3 and arr.shape[2] == 3:
+            pass
+        elif arr.ndim == 2:
+            # Ensure final shape (H,W,1) then repeat
+            arr = np.stack([arr, arr, arr], axis=-1)
+        # Final shape (32,32,3) expected -> flatten
+        arr = arr.reshape(-1)
+        # Remap subset labels if subset
+        if subset is not None:
+            lbl = subset.index(lbl)
+        samples.append((arr, lbl))
+    _DATA_CACHE[dataset][split_key] = samples
+    return samples
 
-def generate_client_data_from_cifar(n_samples: int = 50, train: bool = True, 
-                                     data_dir: str = './data',
-                                     target_classes: Optional[List[int]] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Generate client data by sampling from CIFAR-10 (5-class subset by default).
-    
+
+def generate_samples_from_dataset(dataset: str = "cifar5", n_samples: int = 50, train: bool = True,
+                         data_dir: str = './data') -> Tuple[np.ndarray, np.ndarray]:
+    """Generic client data sampler returning flattened images and labels.
+
     Args:
-        n_samples: Number of samples to return
-        train: Use train or test split
-        data_dir: CIFAR-10 download directory
-        target_classes: List of CIFAR-10 class indices to filter (default: [3,4,5,6,7] = cat,deer,dog,frog,horse)
-    
+        dataset: one of DATASET_REGISTRY keys
+        n_samples: number of samples to draw (with replacement if needed)
+        train: select train or test split
+        data_dir: root directory for downloads
+
     Returns:
-        X: shape (n_samples, 3072) or (n_samples, 32, 32, 3)
-        y: shape (n_samples,) with labels remapped to 0..len(target_classes)-1
+        X: (n_samples, 3072) flattened 32x32x3
+        y: (n_samples,) int labels
     """
-    if target_classes is None:
-        target_classes = [3, 4, 5, 6, 7]  # cat, deer, dog, frog, horse
-    
-    dataset = _get_cifar10_cached(train, data_dir)
-    
-    # Build index map for target classes
-    label_to_new = {orig: i for i, orig in enumerate(target_classes)}
-    indices = [i for i, (_, lbl) in enumerate(dataset) if lbl in target_classes]
-    
-    # Sample n_samples
-    if len(indices) < n_samples:
-        sampled = np.random.choice(indices, size=n_samples, replace=True)
-    else:
-        sampled = np.random.choice(indices, size=n_samples, replace=False)
-    
-    X_list = []
-    y_list = []
-    for idx in sampled:
-        img, lbl = dataset[idx]
-        X_list.append(img)
-        y_list.append(label_to_new[lbl])
-    return np.stack(X_list), np.array(y_list)
+    if dataset not in DATASET_REGISTRY:
+        raise ValueError(f"Unknown dataset '{dataset}'. Available: {list(DATASET_REGISTRY.keys())}")
+    samples = _load_and_cache(dataset, train, data_dir)
+    if len(samples) == 0:
+        raise RuntimeError(f"No samples loaded for dataset {dataset} (after subset filtering).")
+    replace = len(samples) < n_samples
+    idx = np.random.choice(len(samples), size=n_samples, replace=replace)
+    X = np.stack([samples[i][0] for i in idx])
+    y = np.array([samples[i][1] for i in idx])
+    return X, y
 
 
 
 def plot_generated(X, y):
-    """Visualize sample CIFAR-5 images."""
+    """Visualize sample images (assumes flattened 32x32x3)."""
     plt.figure(figsize=(12, 7))
     sample_size = min(20, len(X))
     sample_idx = np.random.choice(len(X), sample_size, replace=False)
     for i in range(min(20, sample_size)):
         idx = sample_idx[i]
-        img = X[idx].reshape(32, 32, 3)  # Reshape flattened CIFAR image
+        img = X[idx].reshape(32, 32, 3)  # Reshape flattened image
         plt.subplot(4, 5, i+1)
-        plt.imshow(img)
+        # If all channels equal treat as grayscale
+        if np.allclose(img[:, :, 0], img[:, :, 1]) and np.allclose(img[:, :, 1], img[:, :, 2]):
+            plt.imshow(img[:, :, 0], cmap='gray')
+        else:
+            plt.imshow(img)
         plt.title(f"L:{int(y[idx])}")
         plt.axis('off')
-    plt.suptitle("Sample CIFAR-5 Client Data (cat,deer,dog,frog,horse)")
+    plt.suptitle("Sample Client Data")
     plt.tight_layout()
 
-
-# ---------- ResNet18 training (unchanged, callable via CLI) ----------
-
-CLASS_NAMES = ["cat", "deer", "dog", "frog", "horse"]
-_CIFAR10_LABELS = {0: "airplane", 1: "automobile", 2: "bird", 3: "cat", 4: "deer", 5: "dog", 6: "frog", 7: "horse", 8: "ship", 9: "truck"}
-TARGET_LABEL_INDICES = [3, 4, 5, 6, 7]
-
-
-class CIFAR5Subset(Dataset):
-    def __init__(self, root: str, train: bool, transform=None, download: bool = True):
-        self.transform = transform
-        self.base = CIFAR10(root=root, train=train, transform=None, download=download)
-        self.indices: List[int] = []
-        self.remapped_labels: List[int] = []
-        label_to_new = {orig: i for i, orig in enumerate(TARGET_LABEL_INDICES)}
-        for idx, (_, lbl) in enumerate(self.base):
-            if lbl in TARGET_LABEL_INDICES:
-                self.indices.append(idx)
-                self.remapped_labels.append(label_to_new[lbl])
-
-    def __len__(self):
-        return len(self.indices)
-
-    def __getitem__(self, i: int):
-        img, _ = self.base[self.indices[i]]
-        lbl = self.remapped_labels[i]
-        if self.transform:
-            img = self.transform(img)
-        return img, lbl
-
-
-def get_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
-
-
-def build_dataloaders(data_dir: str, batch_size: int, num_workers: int = 2) -> Tuple[DataLoader, DataLoader]:
-    train_tf = transforms.Compose([
-        transforms.RandomHorizontalFlip(),
-        transforms.RandomCrop(32, padding=4),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.4914, 0.4822, 0.4465], std=[0.2023, 0.1994, 0.2010])
-    ])
-    test_tf = transforms.Compose([
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.4914, 0.4822, 0.4465], std=[0.2023, 0.1994, 0.2010])
-    ])
-    train_ds = CIFAR5Subset(root=data_dir, train=True, transform=train_tf, download=True)
-    test_ds = CIFAR5Subset(root=data_dir, train=False, transform=test_tf, download=True)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=False)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=False)
-    return train_loader, test_loader
-
-
-def build_model(pretrained: bool, device: torch.device) -> nn.Module:
-    if pretrained:
-        try:
-            weights = torchvision.models.ResNet18_Weights.DEFAULT
-            model = torchvision.models.resnet18(weights=weights)
-        except Exception:
-            model = torchvision.models.resnet18(weights=None)
-    else:
-        model = torchvision.models.resnet18(weights=None)
-    in_features = model.fc.in_features
-    model.fc = nn.Linear(in_features, len(TARGET_LABEL_INDICES))
-    return model.to(device)
-
-
-def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[float, float]:
-    model.eval()
-    correct = 0
-    total = 0
-    loss_sum = 0.0
-    criterion = nn.CrossEntropyLoss()
-    with torch.no_grad():
-        for imgs, labels in loader:
-            imgs = imgs.to(device)
-            labels = labels.to(device)
-            outputs = model(imgs)
-            loss = criterion(outputs, labels)
-            loss_sum += loss.item() * labels.size(0)
-            preds = outputs.argmax(1)
-            correct += (preds == labels).sum().item()
-            total += labels.size(0)
-    return correct / total, loss_sum / total
-
-
-def train(model: nn.Module, train_loader: DataLoader, test_loader: DataLoader, device: torch.device,
-          epochs: int, lr: float, weight_decay: float, out_dir: str):
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-
-    best_acc = 0.0
-    os.makedirs(out_dir, exist_ok=True)
-
-    for epoch in range(1, epochs + 1):
-        model.train()
-        running_loss = 0.0
-        correct = 0
-        total = 0
-        for imgs, labels in train_loader:
-            imgs = imgs.to(device)
-            labels = labels.to(device)
-            optimizer.zero_grad()
-            outputs = model(imgs)
-            loss = criterion(outputs, labels)
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item() * labels.size(0)
-            preds = outputs.argmax(1)
-            correct += (preds == labels).sum().item()
-            total += labels.size(0)
-        scheduler.step()
-        train_acc = correct / total
-        train_loss = running_loss / total
-        test_acc, test_loss = evaluate(model, test_loader, device)
-        print(f"Epoch {epoch:03d}/{epochs} | Train Acc {train_acc:.4f} Loss {train_loss:.4f} | Test Acc {test_acc:.4f} Loss {test_loss:.4f}")
-        if test_acc > best_acc:
-            best_acc = test_acc
-            torch.save({
-                'epoch': epoch,
-                'model_state': model.state_dict(),
-                'best_acc': best_acc,
-                'optimizer_state': optimizer.state_dict(),
-                'scheduler_state': scheduler.state_dict(),
-                'class_names': CLASS_NAMES
-            }, os.path.join(out_dir, 'best_cifar5_resnet18.pt'))
-            print(f"  Saved new best model (accuracy={best_acc:.4f})")
-
-    print(f"Training complete. Best test accuracy: {best_acc:.4f}")
-
-
-def parse_args():
-    p = argparse.ArgumentParser(description="Train ResNet18 on CIFAR-10 5-class subset (cat,deer,dog,frog,horse)")
-    p.add_argument('--data-dir', type=str, default='./data', help='CIFAR-10 root directory')
-    p.add_argument('--batch-size', type=int, default=128)
-    p.add_argument('--epochs', type=int, default=30)
-    p.add_argument('--lr', type=float, default=1e-3)
-    p.add_argument('--weight-decay', type=float, default=1e-4)
-    p.add_argument('--pretrained', action='store_true', help='Use ImageNet pretrained ResNet18 weights')
-    p.add_argument('--out-dir', type=str, default='artifacts')
-    return p.parse_args()
-
-
-def main():
-    args = parse_args()
-    device = get_device()
-    print(f"Using device: {device}")
-    train_loader, test_loader = build_dataloaders(args.data_dir, args.batch_size)
-    model = build_model(args.pretrained, device)
-    train(model, train_loader, test_loader, device, args.epochs, args.lr, args.weight_decay, args.out_dir)
-
-
-if __name__ == '__main__':
-    main()
+def get_num_classes(dataset: str) -> int:
+    return DATASET_REGISTRY[dataset]["num_classes"]
