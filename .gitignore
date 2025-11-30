@@ -1,0 +1,5 @@
+# Ignore virtual environments, data, and generated artifacts
+.venv
+# Python cache
+__pycache__/
+*.pyc
